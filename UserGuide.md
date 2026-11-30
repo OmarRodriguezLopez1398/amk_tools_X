@@ -128,6 +128,81 @@ While this one creates the corresponding plots for the paths that connect MIN1 w
 
 `$amk_gen_view.py FINAL_LL_FA RXNet.cg --paths MIN1 H2+CO2`
 
+## Comparing levels of theory: `amk_compare_levels.py`
+`amk_compare_levels.py` (module *RXCompare*) compares the networks of the same system obtained at several levels (e.g. PM7, PM7 TSs refined with DFT, UMA, MACE). Each level is a FINAL folder given as `LABEL=FINALDIR`; the first one is the reference unless `--ref` says otherwise.
+
+`$amk_compare_levels.py -l PM7//DFT=pm7/FINAL_HL_FA -l PM7=pm7/FINAL_LL_FA -l UMA=uma/FINAL_LL_FA -l MACE=mace/FINAL_LL_FA -o compare_FA`
+
+Reactions are matched between every pair of levels in two stages. Stage 1 requires isomorphic molecular graphs for the TS (bond if d < 1.3 × the sum of covalent radii, or a compatible fragmentation) and for the whole path (MIN–MIN, MIN–PR or PR–PR). Stage 2 computes the symmetry-corrected RMSD (spyrmsd, minimised over the mirror image) of the TS and both ends: **S-2** if the largest one is ≤ 0.20 Å, **S-1** otherwise (same reaction topology, different geometry). TSs matched fragment by fragment also need a similar inter-fragment distance (≤ 0.5 Å change) to be S-2. A greedy 1:1 assignment keeps the best candidate for every TS. Energies are Δ(E+ZPE) in kcal/mol relative to the global minimum of each level (`--ref-min LABEL=MINn` to change it).
+
+The output folder holds `report.txt` (network descriptors, minima and products, pairwise matching, master table of reactions across levels, IRC divergences, MAE/MSE/RMSE against the reference over the S-2 pairs, imaginary frequencies and TSs without counterpart, KMC branching), `matches.csv`, `pairs.csv`, `stats.csv`, `structures.json` (TS geometries of the S-2/S-1 pairs, superimposed), `dashboard.html` and parity/MAE figures in `figs/`. Useful options:
+
+- **--tsdir LABEL=TSDIR**. tsdir of a level: KMC flux per TS (from `KMC/processinformation` and `kmcE*.out`).
+- **--refined LOW=HIGH**. HIGH is the HL refinement of LOW: adds section [0], which links them by TS file name (needs both tsdirs).
+- **--units LABEL=hartree|kcal/mol**. Energy units of a level; by default FINAL_HL_* is hartree and FINAL_LL_* kcal/mol.
+- **--no-frag-sep**, **--frag-sep-thr**, **--rmsd-thr**. Matching thresholds.
+- **--common UMA,MACE**. Levels whose common S-2 reactions are analysed together in section [6].
+- **--names FILE.json**. Optional names of your own, keyed by the automatic name (e.g. `{"HOCHO": "HCOOH", "H2COO": "CH2OO (Criegee)"}`) or by bond-graph signature. Without it, every species is named automatically from its molecular graph with a condensed connectivity formula, valid for any system: each heavy atom with its H (first atom with the H in front: HO, H2C), branches in parentheses, H on a non-carbon atom inside a chain as O(H), `c-` for rings, fragments joined by ` + ` (larger first). FA examples: HOCHO (HCOOH), HOCOH, H2COO, c-H2COO (dioxirane), HCO + OH, COH + OH, CO + H2O, CO2 + H2.
+
+`RXCompare.annotate_graph(G, comparison, label)` copies the per-level energies and the match tiers onto a network graph read with `RXReader.load_network()`, for use in the dashboard. This tool needs *spyrmsd* (`pip install "amk_tools[compare]"`).
+
+## Detecting MLIP hallucinations: `amk_audit_mlip.py`
+`amk_audit_mlip.py` (module *RXAudit*) audits the network of one level, typically an MLIP, against other levels of the same system (the DFT reference and the other MLIP):
+
+`$amk_audit_mlip.py UMA=uma/FINAL_LL_FA --tsdir uma/tsdirLL_FA -a PM7//DFT=pm7/FINAL_HL_FA -a MACE=mace/FINAL_LL_FA --frag-energies frag_uma.json --dft-inputs -o audit_UMA`
+
+Every MIN, TS and PR is checked for **critical** problems (interatomic distances below 0.7 × the sum of covalent radii, H or atoms with two bonds too many, fragments with a negative degree of unsaturation, ZPE = 0, energies more than 1000 kcal/mol below the reference, |ν₁| above 4000 cm⁻¹ or above 2 × the largest |ν₁| of the other levels, minima with an imaginary frequency below −50 cm⁻¹, products above their own TS) and for **warnings** (one extra bond on a heavy atom, a second imaginary frequency below −100 cm⁻¹, a TS without imaginary frequency, pairs of radicals on a singlet surface, bare heavy atoms, one step to three or more fragments). Each TS is then matched against the other levels with the method of `amk_compare_levels.py`. The first `-a` level is the reference (typically PM7//DFT): a TS with an **S-2** counterpart there is *confirmed* (already validated by DFT, never a hallucination; its flags are kept only as information). A TS that AutoMeKin lists as a conformer of a confirmed TS (TSinfo) and connects the same species is a *conformer of confirmed*: another path through a conformer, not a hallucination (with other end points it keeps its score, −1). A PR ↔ PR step with the same fragments on both sides (e.g. CO + H2O ↔ CO + H2O) is a *vdW complex* rearrangement, not a hallucination, only when the TS keeps the same molecules (molecular graph) and lies at most 5 kcal/mol above the complex: moving the molecules around each other only costs intermolecular (vdW, H-bond) energy, while breaking or making a covalent bond costs tens of kcal/mol. Otherwise the TS is scored as any other and the report says why it is not a vdW complex (e.g. UMA TS17 in FA: a COH + OH radical pair 138 kcal/mol above CO + H2O; the PM7//DFT CO + H2O rearrangement lies 0.2 kcal/mol below its complex after ZPE). Every other TS gets a **hallucination score**, the sum of its reasons, written in the report:
+
+| evidence | points |
+|---|---|
+| critical flag of the TS | +4 each |
+| radical pair, bare atom or 3+ fragments in the TS geometry | +3 |
+| TS almost identical to one of its minima (RMSD < 0.10 Å) | +3 |
+| no imaginary frequency, or a second one | +2 |
+| imaginary mode (`normal_modes/TSnnnn.molden`) that does not form/break the bonds that differ between the end points (< 0.4) / that does (≥ 0.8) | +2 / −2 |
+| very flat TS (\|ν₁\| < 100 cm⁻¹), one extra bond on a heavy atom | +1 |
+| critical flag / warning of an end point (not scored when the end point exists in the reference; one extra bond on a heavy atom of an end point is never scored, since real strained or ylidic minima have it) | +2 / +0.5 |
+| S-2 counterpart in another level | −2 |
+
+The imaginary-mode value is |Σ (±1) Δd| / Σ |Δd| over the bonds of the TS and of both end points, where Δd is the change of each distance along the mode and ±1 says whether the bond is formed or broken; the bonds of the end points are first renumbered to the atom order of the TS (equivalent atoms such as the two H of FA can be swapped). In FA the DFT-confirmed UMA TSs give 0.89–0.98 and random displacements 0.15–0.4 (median). It is n/a for steps without bond changes (rotamers, X ↔ X).
+
+Risk: *high* (score ≥ 3), *medium* (≥ 1) or *low*. Flags of the end points weigh little because a radical-pair product is ordinary chemistry. Whether the TS or its end points are missing from the reference is not scored, since it says nothing about the TS (the match column shows it). Every TS that is not confirmed is a DFT candidate, ordered by score, then relevant network, KMC flux and energy (`--dft-min-risk` limits the ORCA inputs). Some hallucinations pass every frequency and energy test, so every new channel that is going to be used must be validated with DFT.
+
+The output folder holds `report.txt`, `ts_audit.csv`, `flags.csv` and `dft_candidates.csv` (ordered by relevant network, KMC flux and energy). With **--dft-inputs**, `dft/` gets an OptTS + NumFreq input and an IRC input (reading the final Hessian and orbitals) for every candidate, with UKS ωB97M-V/def2-TZVPD and BrokenSym 1,1 in mult = 1, plus `run_all.sh`. Charge and multiplicity are read from the `<mol>.dat` next to the FINAL folder (or **--charge**/**--mult**). **--frag-energies FILE.json** gives the absolute E and ZPE (kcal/mol) of the separated fragments, keyed by bond-graph signature (e.g. `"HO-HO"` for water, `"H"` for a hydrogen atom, and optionally `"_FA"` for the reference minimum computed in the same way): products are then compared with their TS as a sum of fragments.
+
+## Submerged barriers: `amk_submerged.py`
+`amk_submerged.py` (module *RXSubmerged*) looks for reactions that start from separated fragments (an entrance channel, e.g. HCO + OH) and reach other species with every TS below the energy of the reactants: at the low temperatures of the interstellar medium only these channels and the barrierless ones are open.
+
+`$amk_submerged.py -l PM7//DFT=pm7/FINAL_HL_FA -l UMA=uma/FINAL_LL_FA --frag-energies UMA=frag_uma.json -e CHO+HO -o submerged_FA`
+
+Products with the same fragments are merged into one asymptote (as a sum of fragments with **--frag-energies**, otherwise the lowest prod.db energy). The network is searched from every entrance (**-e** formula, PR label or name; by default every asymptote with two or more fragments, or only those with a radical with **--radicals**) for the path whose highest TS is lowest; barrierless channels from RXNet.barrless count as captures without barrier. Channels are *open* (all TSs below the entrance and exothermic), *submerged* (all TSs below the entrance), or *low* (effective barrier below **--window**, 5 kcal/mol by default). With several levels, `levels.txt` matches the channels across levels by the bond-graph signature of the species.
+
+## Result dashboards: `amk_dashboard.py`
+`amk_compare_levels.py`, `amk_audit_mlip.py` and `amk_submerged.py` write an interactive `dashboard.html` in their output folder (switch it off with **--no-html**). The page is a single self-contained HTML file (module *RXDashboard*), built from the CSV files of the tool, so it opens offline and can be regenerated without recomputing anything.
+
+- *Screening*: error cards per level, parity plot of the S-2 pairs against the reference (TS energy, forward and reverse barriers, reaction energy), statistics by reaction type, the table of matched reactions and an interactive 3D view of every S-2/S-1 pair: reactant, TS and product of both levels (MIN or fragments; the end points are oriented like the reference TS and product fragments are superimposed one by one), side by side or overlaid, drawn as ball & stick or licorice (drag to rotate, wheel to zoom). When the FINAL folders have `normal_modes/TSnnnn.molden`, the imaginary mode of both TSs can be animated or drawn as arrows (in phase between levels, adjustable amplitude).
+- Every chart has SVG/PNG download buttons and every 3D view a PNG button.
+- *Audit*: a filter for the whole section (all TSs or only those of RXNet.rel), verdict counts, DFT candidates with their score, verdict per TS with the reasons of its score (filter by verdict), a 3D view of the selected TS with its reactant and product (and its counterpart in the reference, side by side or overlaid; imaginary mode animated or as arrows) and flags per species.
+- *Submerged barriers*: choose the entrance asymptote; the channels are listed with their effective barrier at every level and a click shows the best path and its energy profile at each level.
+
+`amk_dashboard.py` joins several result folders, plus links to the network views of `amk_gen_view.py`, into one page:
+
+`$amk_dashboard.py --screening res/1_screening --audit res/2_audit_UMA --submerged res/3_submerged --network "UMA audit"=res/network_UMA.html -t "FA: UMA vs PM7//DFT" -o res/dashboard_FA.html`
+
+## Analysis layers in the dashboard
+`amk_gen_view.py` can color the network by the result of these tools (needs spyrmsd):
+
+`$amk_gen_view.py mace/FINAL_LL_FA RXNet -b --label MACE --compare PM7//DFT=pm7/FINAL_HL_FA --compare UMA=uma/FINAL_LL_FA --tsdir mace/tsdirLL_FA`
+
+`$amk_gen_view.py pm7/FINAL_HL_FA RXNet -b -p --label PM7//DFT --compare UMA=uma/FINAL_LL_FA --merge -o network_PM7_DFT_vs_UMA.html`
+
+- **--compare LABEL=FINALDIR**. Other levels of the same system (repeat); the first one is the reference unless **--reference LABEL** names another one, which can be the level shown (then *tier* colors each reference TS by the best match found by the other levels).
+- **--merge**. Shows the union of the level shown (the reference) and the first --compare level in one network: minima with the same common number and products with the same fragments are one node (species found by the other level only carry its label, e.g. MIN10[UMA], and are outlined in orange; those of the reference only in blue). Each TS is colored *S-2* or *S-1* (both levels, one edge), *only reference* or *only other level*; as in RXReader, one TS is kept per pair of species and the others are listed on hover. With **-p**, the energy profiles show the reference level as solid lines and the other level as dashed lines (energies relative to the reference minimum of each level).
+- **--layer audit|tier|none**. *audit* (default) colors every TS by its RXAudit verdict (confirmed, low, medium or high risk) and outlines the flagged minima and products (red critical, amber warning); *tier* colors it by its match against the reference (S-2, S-1, only this level; barrierless channels in light grey). Hovering a TS shows the verdict, the score, the flags and its energy at the other levels.
+- **--label**, **--tsdir**, **--frag-energies**. Label of the level shown, its tsdir (KMC flux) and its fragment energies.
+
+In a script, `RXAudit.annotate_graph(G, audit)` or `RXCompare.annotate_graph(G, comparison, label)` followed by `RXVisualizer.add_analysis_layer(G, "audit")` (or `"tier"`) does the same before `generate_visualization()`.
+
 ## Dependencies
 + Python >= 3.10
 + NetworkX >= 3.0

@@ -7,6 +7,11 @@
 - **numpy 2 and Bokeh 3 support.** The original package required `numpy<2` and `bokeh<3`, which clashed with the packages AutoMeKin-X installs (for example, fairchem-core 2.x needs numpy >= 2). amk_tools_X now works with numpy 2.x and Bokeh 3.4 to 3.9.
 - **JSmol embedded in the dashboard.** The *jsmol_bokeh_extension* package (Bokeh 2 only) and NodeJS are no longer needed. JSmol is loaded from a CDN when the HTML file is opened.
 - **New dashboard design.** White, blue and black layout with the AutoMeKin-X logo and a link to its repository, a menu bar, the 3D viewer on the left, the network on the right, and the energy profiles and reaction schemes at the bottom.
+- **Comparison of levels of theory.** `amk_compare_levels.py` (module *RXCompare*) matches the reactions of networks obtained at different levels (e.g. PM7, PM7//DFT, UMA, MACE) and reports which ones they share, with what energy error, and which appear at one level only. See the [UserGuide](UserGuide.md).
+- **Detection of MLIP hallucinations.** `amk_audit_mlip.py` (module *RXAudit*) flags unphysical structures, frequencies and energies, chemistry an MLIP without spin is unlikely to describe, and reactions without counterpart at the other levels, ranks the reactions to validate with DFT and writes the ORCA inputs.
+- **Submerged barriers.** `amk_submerged.py` (module *RXSubmerged*) finds the channels that start from separated fragments and reach other species with every TS below the entrance asymptote (open at the low temperatures of the interstellar medium).
+- **Result dashboards.** `amk_compare_levels.py`, `amk_audit_mlip.py` and `amk_submerged.py` also write an interactive `dashboard.html` (module *RXDashboard*: parity plots, verdicts, DFT candidates, submerged channels with their energy profiles), and `amk_dashboard.py` joins the results of all the tools into one page. The pages are self-contained and open offline.
+- **Analysis layers in the dashboard.** `amk_gen_view.py ... --compare LABEL=FINALDIR` colors the network by the MLIP audit or by the match against a reference level, and shows the energies at the other levels on hover.
 - **Command-line tools installed with the package.** `amk_gen_view.py` and `amk_rxn_stats.py` are copied into the environment's `bin/` folder, so there is no need to add the *scripts* folder to `$PATH`.
 
 ## Basic features
@@ -74,7 +79,7 @@ For example:
 amk_gen_view.py FINAL_HL_FA RXNet.cg --barrierless --paths MIN1 --outfile network.html
 ```
 
-The `amk_rxn_stats.py FINALDIR` script computes statistics of the reaction network (see `amk_rxn_stats.py --help`).
+The `amk_rxn_stats.py FINALDIR` script computes statistics of the reaction network (see `amk_rxn_stats.py --help`), and `amk_compare_levels.py -l REF=FINALDIR1 -l OTHER=FINALDIR2 ...` compares the networks of several levels of theory, `amk_audit_mlip.py LABEL=FINALDIR -a REF=FINALDIR ...` audits an MLIP network and `amk_submerged.py -l LABEL=FINALDIR ...` finds submerged barriers (all three need `pip install "amk_tools[compare]"`).
 
 If more control is desired, the user should use a custom Python script: see the [UserGuide](UserGuide.md) for the Python workflow and a reference script.
 
