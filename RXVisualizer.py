@@ -6,6 +6,7 @@ import bokeh.layouts
 import bokeh.core.properties
 import argparse
 import sys
+import os
 from string import Template
 import RXReader as arx
 import amk_assets
@@ -507,6 +508,196 @@ if (host.amkJSmolPending) {
 	script_source.js_on_change("data",js_run_script)
 	return info_dict,applet,script_source
 
+### Analysis layers (amk_tools_X): edges colored by the result of RXCompare or RXAudit
+layer_styles = {
+	"audit": {"title": "MLIP audit",
+			  "order": ["confirmed", "conformer", "vdw", "low", "medium", "high"],
+			  "colors": {"confirmed": "#16a34a", "conformer": "#0d9488", "vdw": "#7c3aed", "low": "#2563eb", "medium": "#ca8a04", "high": "#dc2626"},
+			  "labels": {"confirmed": "confirmed (S-2 in reference)", "conformer": "conformer of a confirmed TS", "vdw": "vdW complex rearrangement", "low": "low risk",
+						 "medium": "medium risk", "high": "high risk"}},
+	"tier": {"title": "Match vs reference",
+			 "order": ["1", "2", "only", "none", "bl"],
+			 "colors": {"1": "#16a34a", "2": "#ca8a04", "only": "#dc2626", "none": "#94a3b8", "bl": "#cbd5e1"},
+			 "labels": {"1": "S-2", "2": "S-1", "only": "only this level", "none": "not in reference", "bl": "barrierless"}},
+	"merge": {"title": "Match",
+			  "order": ["1", "2", "ref", "other", "bl"],
+			  "colors": {"1": "#16a34a", "2": "#ca8a04", "ref": "#2563eb", "other": "#ea580c", "bl": "#94a3b8"},
+			  "labels": {"1": "S-2 (both levels)", "2": "S-1 (both levels)", "ref": "only reference", "other": "only other level",
+						 "bl": "barrierless"}},
+}
+
+def layer_style(G,layer):
+	"""layer_styles[layer], with the level names of a merged graph (merge_level_graphs()) in the labels."""
+	st = dict(layer_styles[layer])
+	if (layer == "merge"):
+		st["labels"] = dict(st["labels"],**G.graph.get("merge_labels",{}))
+	return st
+
+def add_analysis_layer(G,layer="audit"):
+	"""Prepare the edge attributes used by bokeh_network_view() to color the network by an analysis:
+	- layer="audit": after RXAudit.annotate_graph(G,audit), color by verdict.
+	- layer="tier": after RXCompare.annotate_graph(G,comparison,label), color by match tier against the reference.
+	Every edge gets layer_color, layer_label and the text fields shown on hover (verdict, flags, tier,
+	energies at the other levels), so that the Bokeh data source has the same columns for all edges.
+	Nodes get layer_line (outline color: red for critical audit flags, amber for warnings)."""
+	st = layer_style(G,layer)
+	for u,v,ed in G.edges(data=True):
+		if (layer == "audit"):
+			key = ed.get("audit_verdict")
+		elif (layer == "merge"):
+			key = ed.get("merge_status")
+		else:
+			tier = ed.get("match_tier")
+			key = "bl" if ed.get("barrless") else "only" if ed.get("only_in") else (str(tier) if tier else "none")
+		if key not in st["colors"]:
+			key = None
+		ed["layer_color"] = st["colors"].get(key,amk_palette["textSecondary"])
+		ed["layer_label"] = st["labels"].get(key,"-")
+		ed["audit_verdict"] = str(ed.get("audit_verdict","-"))
+		ed["audit_flags"] = str(ed.get("audit_flags","-"))
+		ed["audit_score"] = str(ed.get("audit_score","-"))
+		ed["match_tier_txt"] = {1: "S-2", 2: "S-1"}.get(ed.get("match_tier"), "-")
+		levels = ed.get("e_levels")
+		ed["e_levels_txt"] = ", ".join("%s %.1f" % kv for kv in levels.items()) if levels else "-"
+		ed["also_txt"] = str(ed.get("also_txt","-"))
+	for n,nd in G.nodes(data=True):
+		sev = nd.get("audit_severity","-")
+		nd["layer_line"] = {"critical":"#dc2626","warning":"#f59e0b"}.get(sev,amk_palette["border"])
+		if (layer == "merge"):
+			nd["layer_line"] = {"ref":st["colors"]["ref"],"other":st["colors"]["other"]}.get(nd.get("presence"),amk_palette["textPrimary"])
+		nd["audit_severity"] = str(sev)
+		nd["audit_flags"] = str(nd.get("audit_flags","-"))
+		levels = nd.get("e_levels")
+		nd["e_levels_txt"] = ", ".join("%s %.1f" % kv for kv in levels.items()) if levels else "-"
+	G.graph["analysis_layer"] = layer
+	return G
+
+def merge_level_graphs(Gref,Goth,comp,other):
+	"""Union of the networks of the reference level and another level, for the matching view.
+	Input:
+	- Gref, Goth. nx.Graph objects from RXReader.load_network() for the reference level and the other one
+	  (vibrations, if wanted, already added with vibr_displ_parser() + add_vibr_models()).
+	- comp. RXCompare.Comparison of (at least) both levels; comp.ref is the reference.
+	- other. String, label of the other level.
+	Output:
+	- G. nx.Graph: minima with the same common number (RXCompare minimum labels) and products with
+	  the same fragments are one node; species of the other level only get the level in brackets
+	  (MIN10[UMA]). A TS with an S-2/S-1 partner is one edge; TSs found by one level only are kept
+	  (as RXReader does, one TS per pair of species: the others are listed on hover). Nodes and edges
+	  get e_ref and e_oth (kcal/mol, relative to the reference minimum of each level in comp), presence
+	  (ref, other, both), merge_status (1, 2, ref, other, bl) and e_levels; G.graph["merge"] holds both labels.
+	  Call add_analysis_layer(G,"merge") afterwards."""
+	import RXCompare as rxc
+	ref = comp.ref
+	A,B = comp.D[ref],comp.D[other]
+	tag = "[%s]" % other
+	sig = lambda m: rxc._norm_sig(rxc.graph_sig(m))
+	pr_ref = {}
+	for k in sorted(A["prods"]):
+		pr_ref.setdefault(sig(A["prods"][k]),"PR%d" % k)
+	def de_node(D,n):
+		n = str(n)
+		if n.startswith("MIN"):
+			m = D["mins"].get(int(n[3:]))
+		else:
+			m = D["prods"].get(int(n[2:]))
+		return round(float(m["de"]),2) if m else None
+	def name_oth(n):
+		if n.startswith("MIN"):
+			lab = B["minlab"].get(int(n[3:]))
+			return "MIN" + lab if lab else n + tag
+		k = int(n[2:])
+		return pr_ref.get(sig(B["prods"][k]),n + tag) if k in B["prods"] else n + tag
+	def de_ts(D,name):
+		t = int(name[2:]) if name.startswith("TS") and not name.startswith("TSb") else None
+		return round(float(D["tss"][t]["de"]),2) if t in D["tss"] else None
+	G = nx.Graph()
+	G.graph.update(Gref.graph)
+	G.graph["merge"] = [ref,other]
+	G.graph["merge_labels"] = {"ref":"only " + ref,"other":"only " + other}
+	for n,nd in Gref.nodes(data=True):
+		d = copy.deepcopy(dict(nd))
+		d.update(e_ref=de_node(A,n),e_oth=None,presence="ref",e_levels={"%s %s" % (ref,n):de_node(A,n)})
+		G.add_node(n,**d)
+	for n,nd in Goth.nodes(data=True):
+		m = name_oth(n)
+		e = de_node(B,n)
+		if m in G:
+			G.nodes[m].update(e_oth=e,presence="both")
+			G.nodes[m]["e_levels"]["%s %s" % (other,n)] = e
+		else:
+			d = copy.deepcopy(dict(nd))
+			d.update(name=m,e_ref=None,e_oth=e,presence="other",e_levels={"%s %s" % (other,n):e})
+			G.add_node(m,**d)
+	pair_a = {p["a"]:p for p in comp.PAIRS[(ref,other)][0]}
+	pair_b = {p["b"]:p for p in comp.PAIRS[(ref,other)][0]}
+	for u,v,ed in Gref.edges(data=True):
+		d = copy.deepcopy(dict(ed))
+		name = d["name"]
+		if (d.get("barrless")):
+			d.update(merge_status="bl",e_ref=max(G.nodes[u]["e_ref"],G.nodes[v]["e_ref"]),e_oth=None,
+					 e_levels={},also_txt="barrierless in " + ref)
+		else:
+			t = int(name[2:])
+			p = pair_a.get(t)
+			d.update(e_ref=de_ts(A,name),e_oth=None,e_levels={"%s %s" % (ref,name):de_ts(A,name)},also_txt="-")
+			d["merge_status"] = str(p["tier"]) if p else "ref"
+			if p:
+				d["e_oth"] = de_ts(B,"TS%d" % p["b"])
+				d["e_levels"]["%s TS%d" % (other,p["b"])] = d["e_oth"]
+				d["rmsd_ts"] = round(float(p["rmsd"]["ts"]),4)
+		d["energy"] = d["e_ref"]
+		G.add_edge(u,v,**d)
+	def note(ed,txt):
+		ed["also_txt"] = txt if ed.get("also_txt","-") in ("-","") else ed["also_txt"] + "; " + txt
+	for u,v,ed in Goth.edges(data=True):
+		mu,mv = name_oth(u),name_oth(v)
+		if (mu == mv):
+			continue
+		name = ed["name"]
+		if (ed.get("barrless")):
+			if G.has_edge(mu,mv):
+				if G.edges[mu,mv]["merge_status"] == "bl":
+					G.edges[mu,mv]["also_txt"] = "barrierless in both levels"
+				else:
+					note(G.edges[mu,mv],"barrierless in " + other)
+				continue
+			d = copy.deepcopy(dict(ed))
+			e = [G.nodes[x]["e_oth"] for x in (mu,mv) if G.nodes[x]["e_oth"] is not None]
+			d.update(name=name + tag,merge_status="bl",e_ref=None,e_oth=max(e) if e else None,e_levels={},
+					 also_txt="barrierless in " + other)
+			d["energy"] = d["e_oth"]
+			G.add_edge(mu,mv,**d)
+			continue
+		t = int(name[2:])
+		p = pair_b.get(t)
+		if p and any(str(x.get("name")) == "TS%d" % p["a"] for x in [G.edges[mu,mv]] if G.has_edge(mu,mv)):
+			continue                      # merged into the reference edge
+		lab = "%s %s" % (other,name)
+		if G.has_edge(mu,mv):
+			note(G.edges[mu,mv],"%s (%s, %.1f)" % (lab,{1:"S-2",2:"S-1"}.get(p["tier"]) if p else "only " + other,de_ts(B,name)))
+			continue
+		d = copy.deepcopy(dict(ed))
+		d.update(name=name + tag,e_ref=None,e_oth=de_ts(B,name),e_levels={lab:de_ts(B,name)},also_txt="-",
+				 merge_status=str(p["tier"]) if p else "other")
+		if p:
+			d["e_ref"] = de_ts(A,"TS%d" % p["a"])
+			d["e_levels"] = {"%s TS%d" % (ref,p["a"]):d["e_ref"],lab:d["e_oth"]}
+		d["energy"] = d["e_ref"] if d["e_ref"] is not None else d["e_oth"]
+		G.add_edge(mu,mv,**d)
+	for n,nd in G.nodes(data=True):
+		nd["energy"] = nd["e_ref"] if nd["e_ref"] is not None else nd["e_oth"]
+	# same columns everywhere, for the Bokeh data sources
+	keys_n = set().union(*[set(nd) for _,nd in G.nodes(data=True)])
+	keys_e = set().union(*[set(ed) for _,_,ed in G.edges(data=True)])
+	for _,nd in G.nodes(data=True):
+		for k in keys_n:
+			nd.setdefault(k,None)
+	for _,_,ed in G.edges(data=True):
+		for k in keys_e:
+			ed.setdefault(k,None)
+	return G
+
 def bokeh_network_view(G,positions=None,width=800,height=600,graph_title="Reaction network representation",out_backend="canvas",
 					   map_field="energy",hide_energy=False,palette=amk_palette["nodeEnergyRamp"]):
 	'''
@@ -567,8 +758,30 @@ def bokeh_network_view(G,positions=None,width=800,height=600,graph_title="Reacti
 
 	# For edges, only modify selection glyph by now
 	edgesource = Gbok.edge_renderer.data_source
-	Gbok.edge_renderer.glyph = bkm.MultiLine(line_width=1.5,line_color=amk_palette["textSecondary"],line_alpha=0.8)
-	Gbok.edge_renderer.hover_glyph = bkm.MultiLine(line_width=2.5,line_color=amk_palette["accent"])
+	layer = G.graph.get("analysis_layer")
+	layer_legend = None
+	if (layer):
+		# colored by an analysis layer (add_analysis_layer): thicker lines and a legend
+		Gbok.edge_renderer.glyph = bkm.MultiLine(line_width=3,line_color="layer_color",line_alpha=0.9)
+		Gbok.edge_renderer.hover_glyph = bkm.MultiLine(line_width=4.5,line_color="layer_color")
+		Gbok.node_renderer.glyph = bkm.Scatter(marker="circle",size=30,fill_color=colormap,fill_alpha=0.5,
+											   line_color="layer_line",line_width=2.5)
+		st = layer_style(G,layer)
+		used = {ed[2].get("layer_label") for ed in G.edges(data=True)}
+		items = []
+		for key in st["order"]:
+			if st["labels"][key] in used:
+				rnd = bfig.line([0,0],[0,0],line_color=st["colors"][key],line_width=3,visible=False)
+				items.append(bkm.LegendItem(label=st["labels"][key],renderers=[rnd]))
+		if items:
+			legend = bkm.Legend(items=items,title=st["title"],location="top_left",
+								label_text_font=amk_palette["fontBody"],label_text_font_size="1.2vh",
+								title_text_font=amk_palette["fontBody"],title_text_font_size="1.2vh",
+								background_fill_alpha=0.85,border_line_color=amk_palette["border"])
+			layer_legend = legend
+	else:
+		Gbok.edge_renderer.glyph = bkm.MultiLine(line_width=1.5,line_color=amk_palette["textSecondary"],line_alpha=0.8)
+		Gbok.edge_renderer.hover_glyph = bkm.MultiLine(line_width=2.5,line_color=amk_palette["accent"])
 	Gbok.edge_renderer.selection_glyph = bkm.MultiLine(line_width=3,line_color=amk_palette["highlight"])
 
 	# Add labels according to the positioning object, first for nodes and then for edges
@@ -621,12 +834,24 @@ def bokeh_network_view(G,positions=None,width=800,height=600,graph_title="Reacti
  		} else {
 			hover.tooltips = [["tag","@name"],["E","@energy{%.2f}"],["formula","@formula"]]
 		}
+		// analysis layers (add_analysis_layer): energies at other levels and audit flags
+		var extra = []
+		if (nrend.data["e_levels_txt"]) { extra.push(["other levels","@e_levels_txt"]) }
+		if (nrend.data["audit_flags"]) { extra.push(["flags","@audit_flags"]) }
+		if (extra.length > 0) { hover.tooltips = hover.tooltips.concat(extra) }
 	}
 	'''
 	### but this will be overridden if energy is hidden
 	hover_node = bkm.HoverTool(description="Node hover",renderers=[Gbok.node_renderer],formatters={"@energy":"printf"})
 	hover_node.callback = bkm.CustomJS(args=dict(hover=hover_node,graph=Gbok),code=hoverJS)
-	hover_edge = bkm.HoverTool(description="Edge hover",tooltips=[("tag","@name"),("E","@energy{%.2f}")],
+	edge_tips = [("tag","@name"),("E","@energy{%.2f}")]
+	if (layer == "audit"):
+		edge_tips += [("verdict","@audit_verdict"),("score","@audit_score"),("flags","@audit_flags"),("other levels","@e_levels_txt")]
+	elif (layer == "tier"):
+		edge_tips += [("match","@layer_label"),("levels","@e_levels_txt")]
+	elif (layer == "merge"):
+		edge_tips = [("tag","@name"),("match","@layer_label"),("levels","@e_levels_txt"),("same pair of species","@also_txt")]
+	hover_edge = bkm.HoverTool(description="Edge hover",tooltips=edge_tips,
 							   formatters={"@energy":"printf"},renderers=[Gbok.edge_renderer],line_policy="interp")
 	if hide_energy:
 		hover_node = bkm.HoverTool(description="Node hover",renderers=[Gbok.node_renderer],
@@ -657,6 +882,10 @@ def bokeh_network_view(G,positions=None,width=800,height=600,graph_title="Reacti
 	highl_callback = bkm.CustomJS(args={"graph":Gbok}, code=js_callback_dict["highlightNeighbors"])
 	highlight = bkm.CustomAction(icon=iconH,callback=highl_callback,description="Highlight")
 	bfig.add_tools(highlight)
+	# the layer legend goes last: full_view_layout() and the JS callbacks address the node/edge
+	# label sets as bfig.center[2] and bfig.center[3]
+	if (layer_legend is not None):
+		bfig.add_layout(layer_legend)
 
 	return bfig,Gbok
 
@@ -687,8 +916,16 @@ def profile_datasourcer(G,profile_list):
 		yvals = [e for evalue in energies for e in (evalue,evalue)]
 		labels = [lab for labvalue in cleaned_prof for lab in (labvalue,labvalue)]
 		formula_col = [form for formula in formulas for form in (formula,formula)]
+		cols = {"x":xvals,"y":yvals,"lab":labels,"form":formula_col}
+		if (G.graph.get("merge")):
+			# merged graph (merge_level_graphs()): y = reference level, y2 = other level (NaN where absent)
+			nan = lambda e: float("nan") if e is None else float(e)
+			e1 = [nan(arx.simple_prop_fetch(G,entry,"e_ref")) for entry in working_prof]
+			e2 = [nan(arx.simple_prop_fetch(G,entry,"e_oth")) for entry in working_prof]
+			cols["y"] = [e for evalue in e1 for e in (evalue,evalue)]
+			cols["y2"] = [e for evalue in e2 for e in (evalue,evalue)]
 		# save as ColumnDataSource
-		prof_cds = bkm.ColumnDataSource(data={"x":xvals,"y":yvals,"lab":labels,"form":formula_col})
+		prof_cds = bkm.ColumnDataSource(data=cols)
 		cds_list.append(prof_cds)
 	return cds_list
 
@@ -754,8 +991,20 @@ def profile_bokeh_plot(G,profile_list,condition=[],width=600,height=600,out_back
 		cndx = (ii % 10)
 		rx_line = bfig.line(x="x",y="y",color=palette[cndx],source=cdspath,line_width=style_information["profileLineWidth"])
 		skeleton_lines.append(rx_line)
+		merged = "y2" in cdspath.data
+		if (merged):
+			# other level of a merged graph: dashed line and lighter boxes
+			rx_line2 = bfig.line(x="x",y="y2",color=palette[cndx],source=cdspath,line_width=style_information["profileLineWidth"],
+								 line_dash="dashed")
+			skeleton_lines.append(rx_line2)
+			cds_lab2 = bkm.ColumnDataSource({"x":np.array([float(v) + 0.5 for v in cdspath.data["x"][::2]]),"y2":cdspath.data["y2"][::2]})
+			rx_rect2 = bfig.add_glyph(cds_lab2,bkm.Rect(x="x",y="y2",fill_color=palette[cndx],fill_alpha=0.35,width=1,
+														  height=style_information["profileBoxHeight"],line_width=0,name="RECTANGLE"))
 		# Prepare labels, slicing the original CDS to avoid repetitions
 		cds_lab = bkm.ColumnDataSource({k:cdspath.data[k][::2] for k in ["x","y","lab"]})
+		if (merged):
+			# species found only by the other level: label at its energy
+			cds_lab.data["y"] = [a if a == a else b for a,b in zip(cdspath.data["y"][::2],cdspath.data["y2"][::2])]
 		cds_lab.data["elab"] = np.array(["%.1f" % float(e) for e in cds_lab.data["y"]])
 		cds_lab.data["x"] = np.array([(float(item) + 0.5) for item in cds_lab.data["x"]])
 		rect = bkm.Rect(x="x",y="y",fill_color=palette[cndx],fill_alpha=0.9,width=1,height=style_information["profileBoxHeight"],line_width=0,name="RECTANGLE")
@@ -776,6 +1025,9 @@ def profile_bokeh_plot(G,profile_list,condition=[],width=600,height=600,out_back
 		### Add filtering: hide when filter condition is not fulfilled
 		rx_line.visible = condition[ii]
 		rx_rect.visible = condition[ii]
+		if (merged):
+			rx_line2.visible = condition[ii]
+			rx_rect2.visible = condition[ii]
 		rx_label.visible = condition[ii]
 		energy_label.visible = False
 
@@ -801,10 +1053,18 @@ def profile_bokeh_plot(G,profile_list,condition=[],width=600,height=600,out_back
  		} else {
 			hover.tooltips = [["tag","@lab"],["E","@y{%.2f}"],["formula","@form"]]
 		}
+		if (rend_obj.data["y2"]) {
+			hover.tooltips[1] = [levels[0],"@y{%.2f}"]
+			hover.tooltips.splice(2,0,[levels[1],"@y2{%.2f}"])
+		}
 	}
 	'''
-
-	hover_prof.callback = bkm.CustomJS(args=dict(hover=hover_prof),code=hover_profJS)
+	levels = G.graph.get("merge") or ["",""]
+	if (G.graph.get("merge")):
+		bfig.title.text = "solid: %s · dashed: %s" % tuple(levels)
+		bfig.title.text_font = amk_palette["fontBody"]
+		hover_prof.formatters = {"@y":"printf","@y2":"printf"}
+	hover_prof.callback = bkm.CustomJS(args=dict(hover=hover_prof,levels=list(levels)),code=hover_profJS)
 	
 	bfig.add_tools(hover_prof)
 	bfig.js_on_event('reset',bkm.CustomJS(args = {"prof":bfig}, code = js_callback_dict["resetProfile"]))
@@ -982,6 +1242,8 @@ js_callback_dict = {
 		"selectProfileByMol":"""
 		// graph - bokeh graph for the network view, use to fetch node and edge renderers
 		// prof - bokeh figure for the profiles
+		var Nlines = (prof.center.length - 2)/2
+		var R = prof.renderers.length/Nlines
 		var nrend = graph.node_renderer.data_source
 		var erend = graph.edge_renderer.data_source
 		var ninds = nrend.selected.indices
@@ -993,31 +1255,25 @@ js_callback_dict = {
 		} else {
 			var rend = null
 			// make everything visible
-			for (let [index,line] of prof.renderers.entries()){
-				prof.renderers[index].visible = true
-				// only EVEN entries for center
-				if (index % 2 == 0){
-					prof.center[index+2].visible = true
-				}
-			} 
+			for (let i = 0 ; i < Nlines ; i++){
+				for (let k = 0 ; k < R ; k++){ prof.renderers[R*i+k].visible = true }
+				prof.center[2*i+2].visible = true
+			}
 			return true
 		}
 		var ndx = rend.selected.indices[0]
 		var sel_spc = rend.data["name"][ndx]
-		// labels are stored in "center" property of the figure
-		// and we have TWO renderers per entry: skeleton and rectangle
-		var Nlines = prof.renderers.length/2
+		// labels are stored in "center" property of the figure (tag and energy per profile, after the
+		// two grids) and there are R renderers per profile: skeleton and rectangle (and the dashed
+		// skeleton and rectangles of the other level in a merged graph)
 		for (let i = 0 ; i < Nlines ; i++){
-			const index = 2*i
-			var current_data = prof.renderers[index].data_source
+			var current_data = prof.renderers[R*i].data_source
 			var labels = current_data.data["lab"]
 			// use ! to negate inclusion
 			if (!labels.includes(sel_spc)){
-				prof.renderers[index].visible = false
-				prof.renderers[index+1].visible = false
-				// labels are also duplicated: first tag, then energy.
-				prof.center[index+2].visible = false
-				prof.center[index+3].visible = false
+				for (let k = 0 ; k < R ; k++){ prof.renderers[R*i+k].visible = false }
+				prof.center[2*i+2].visible = false
+				prof.center[2*i+3].visible = false
 			} 
 		prof.properties.renderers.change.emit()
 		}
@@ -1031,18 +1287,17 @@ js_callback_dict = {
 		function overThreshold(element){
 			return element > thr
 		}
-		var Nlines = prof.renderers.length/2
+		var Nlines = (prof.center.length - 2)/2
+		var R = prof.renderers.length/Nlines
 		for (let i = 0 ; i < Nlines ; i++){
-			const index = 2*i
-			var current_data = prof.renderers[index].data_source
+			var current_data = prof.renderers[R*i].data_source
 			var energies = current_data.data["y"]
 			//hide if anything is above the threshold
 			if (energies.some(overThreshold)){
-				prof.renderers[index].visible = false
-				prof.renderers[index+1].visible = false
+				for (let k = 0 ; k < R ; k++){ prof.renderers[R*i+k].visible = false }
 				// labels are also duplicated: first tag, then energy.
-				prof.center[index+2].visible = false
-				prof.center[index+3].visible = false
+				prof.center[2*i+2].visible = false
+				prof.center[2*i+3].visible = false
 			} 
 		}
 		""",
@@ -1050,14 +1305,13 @@ js_callback_dict = {
 		"resetProfile":"""
 		// prof - bokeh figure for the profiles
 		// make everything visible
-		var Nlines = prof.renderers.length/2
+		var Nlines = (prof.center.length - 2)/2
+		var R = prof.renderers.length/Nlines
 		for (let i = 0 ; i < Nlines ; i++){
-			const index = 2*i
-			prof.renderers[index].visible = true
-			prof.renderers[index+1].visible = true
+			for (let k = 0 ; k < R ; k++){ prof.renderers[R*i+k].visible = true }
 			// tags are EVEN entries and energies are ODD
-			prof.center[index+2].visible = true
-			prof.center[index+3].visible = false
+			prof.center[2*i+2].visible = true
+			prof.center[2*i+3].visible = false
 		}
 		""",
 
@@ -1092,12 +1346,12 @@ js_callback_dict = {
 	// show ENERGY labels for the profile
 	// prof - bokeh profile for figures, state - counter for the inner state
 	state[0] = !state[0]
-	var Nlines = prof.renderers.length/2
+	var Nlines = (prof.center.length - 2)/2
+	var R = prof.renderers.length/Nlines
 	for (let i = 0 ; i < Nlines ; i++){
-		// show or hide for ODD ii values (energy label) AND only for visible renderers
-		var jj = 2*i + 1
-		if (prof.renderers[jj-1].visible == true){
-			prof.center[jj+2].visible = state[0]
+		// show or hide the energy label only for visible renderers
+		if (prof.renderers[R*i].visible == true){
+			prof.center[2*i+3].visible = state[0]
 		} 
 	}
 	""",
@@ -1476,6 +1730,18 @@ def pass_args_cmd(pass_args=[]):
 	g4 = argparser.add_argument_group("Aspect handling")
 	g4.add_argument("--resolution","-r",help="Size for the HTML visualization, of the form WIDTH,HEIGHT in pixels",type=str,default="1400,800")
 	g4.add_argument("--fasterlayout","-f",help="Use the faster nx.spring_layout as default",action='store_true')
+	g5 = argparser.add_argument_group("Analysis layers (amk_tools_X, needs spyrmsd)")
+	g5.add_argument("--compare",help="Other level of the same system, LABEL=FINALDIR (repeat; the first one is the reference unless --reference says otherwise)",
+					action="append",metavar="LABEL=FINALDIR")
+	g5.add_argument("--reference",help="Label of the reference level for the comparison: one of the --compare labels or the --label of the level shown (default: first --compare)",
+					type=str,default=None)
+	g5.add_argument("--merge",help="Show the union of the level shown (the reference) and the first --compare level: species and TSs of both, colored S-2 / S-1 / only one level, with the energy profiles of both levels",
+					action="store_true")
+	g5.add_argument("--label",help="Label of the level shown (default: from the folder name)",type=str,default=None)
+	g5.add_argument("--layer",help="Color the network by the MLIP audit (RXAudit) or by the match tier against the reference (RXCompare). Default: audit when --compare is given",
+					choices=["audit","tier","none"],default=None)
+	g5.add_argument("--frag-energies",help="Fragment energies (JSON) for the audit: products as sum of fragments",type=str,default=None)
+	g5.add_argument("--tsdir",help="tsdir of the level shown, for the KMC flux in the audit",type=str,default=None)
 	try:
 		if (pass_args):
 			args = argparser.parse_args(pass_args)
@@ -1487,6 +1753,54 @@ def pass_args_cmd(pass_args=[]):
 		sys.exit()
 	return args
 
+def add_layer_cmd(G,args):
+	"""Analysis layer for gen_view_cmd(): run RXAudit or RXCompare on the level shown against the
+	--compare levels and copy the result onto G (see add_analysis_layer())."""
+	layer = getattr(args,"layer",None)
+	others = getattr(args,"compare",None) or []
+	if (layer == "none" or (not others and layer is None)):
+		return G
+	if (not others):
+		sys.exit("--layer needs at least one --compare LABEL=FINALDIR")
+	layer = layer or "audit"
+	if (getattr(args,"merge",False)):
+		layer = "merge"
+	import RXCompare as rxc
+	levels = []
+	for item in others:
+		if ("=" not in item):
+			sys.exit("--compare must look like LABEL=FINALDIR, got '%s'" % item)
+		lab,fin = item.split("=",1)
+		levels.append(rxc.Level(lab,fin))
+	label = args.label or os.path.basename(os.path.normpath(args.finaldir))
+	this = rxc.Level(label,args.finaldir,tsdir=getattr(args,"tsdir",None))
+	ref = getattr(args,"reference",None) or levels[0].label
+	if (layer == "merge"):
+		# the level shown is the reference; union with the first --compare level
+		comp = rxc.compare_levels([this] + levels,ref=label)
+		other = levels[0]
+		Goth = arx.load_network(other.finaldir,rxnfile=args.rxnfile,barrierless=args.barrierless,check_connection=True)
+		if (args.vibrations != 0):
+			for g,fin in ((G,args.finaldir),(Goth,other.finaldir)):
+				arx.vibr_displ_parser(fin,g,args.vibrations,args.geomolden)
+				add_vibr_models(g)
+		Gm = merge_level_graphs(G,Goth,comp,other.label)
+		add_analysis_layer(Gm,"merge")
+		return Gm
+	if (layer == "audit"):
+		import RXAudit as rxa
+		fe = rxa.load_frag_energies(args.frag_energies) if args.frag_energies else None
+		audit = rxa.audit_level(this,levels,frag_energies=fe)
+		rxa.annotate_graph(G,audit)
+		# energies at the other levels on hover: also run the comparison
+		comp = rxc.compare_levels(levels + [this],ref=levels[0].label)
+		rxc.annotate_graph(G,comp,label)
+	else:
+		comp = rxc.compare_levels(levels + [this],ref=ref)
+		rxc.annotate_graph(G,comp,label)
+	add_analysis_layer(G,layer)
+	return G
+
 def gen_view_cmd(args):
 	'''Generate a visualization via generate_visualization() through the commandline arguments handled by pass_args_cmd()
 	Input:
@@ -1495,18 +1809,12 @@ def gen_view_cmd(args):
 	- Gwork. NetworkX.Graph object generated by RX_builder(), possibly including paths in pathList property.
 	- view. Bokeh visualization from full_view_layout().
 	'''
-	# Read the graph
-	data = arx.RX_parser(finaldir=args.finaldir,rxnfile=args.rxnfile,check_connection=True)
-	if (args.barrierless):
-		data_barrless = arx.RX_parser(finaldir=args.finaldir,rxnfile="RXNet.barrless")
-		joined_data = [data[ii]+data_barrless[ii] for ii in range(len(data))]
-		data = joined_data
-	G = arx.RX_builder(finaldir=args.finaldir,data=data)
+	# Read the graph (and manage reference state changes)
+	G = arx.load_network(args.finaldir,rxnfile=args.rxnfile,barrierless=args.barrierless,
+						 check_connection=True,ref_state=args.ref_state)
+	G = add_layer_cmd(G,args)
+	merged = bool(G.graph.get("merge"))
 
-	# Manage reference state changes
-	if (args.ref_state):
-		arx.switch_ref_state(G,args.ref_state)
-	
 	# Path handling: several situations are possible: i) SOURCE and TARGET, ii) only SOURCE, iii) not SOURCE nor TARGET, iv) --paths not passed
 	# For i), ii) and iii), paths shall be added, and args.paths will be a LIST
 	# Also, several sources or targets can be passed, comma-separated
@@ -1548,7 +1856,7 @@ def gen_view_cmd(args):
 	else:
 		lay_function = nx.kamada_kawai_layout
 	view = generate_visualization(Gwork,finaldir=args.finaldir,title=args.title,outfile=args.outfile,
-								  Nvibrations=args.vibrations,with_profiles=paths_passed,size=(width_value,height_value),
+								  Nvibrations=0 if merged else args.vibrations,with_profiles=paths_passed,size=(width_value,height_value),
 								  layout_function=lay_function,geo_molden_update=args.geomolden)
 
 	return Gwork,view
