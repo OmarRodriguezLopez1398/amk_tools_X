@@ -591,7 +591,7 @@ def merge_level_graphs(Gref,Goth,comp,other):
 	ref = comp.ref
 	A,B = comp.D[ref],comp.D[other]
 	tag = "[%s]" % other
-	sig = lambda m: rxc._norm_sig(rxc.graph_sig(m))
+	sig = rxc.species_key
 	pr_ref = {}
 	for k in sorted(A["prods"]):
 		pr_ref.setdefault(sig(A["prods"][k]),"PR%d" % k)

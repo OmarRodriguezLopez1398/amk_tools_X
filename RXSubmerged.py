@@ -36,7 +36,9 @@ WINDOW = 5.0     # kcal/mol: "low" barriers shown together with the submerged on
 
 
 def species_key(m):
-	return rxc._norm_sig(rxc.graph_sig(m))
+	'''Isomer-specific key (RXCompare.species_key): products are grouped into one asymptote only
+	when their fragments are the same molecules, not merely the same bond types.'''
+	return rxc.species_key(m)
 
 
 class Submerged:
@@ -59,7 +61,7 @@ class Submerged:
 		'''--names entry if given, else the condensed formula from the molecular graph
 		(RXCompare.species_name: HOCHO, HCO + OH, ...), so any system gets readable names.'''
 		auto = self.autoname.get(key, key)
-		return self.names.get(key) or self.raw_names.get(auto) or auto
+		return self.names.get(key.split(' #')[0]) or self.raw_names.get(auto) or auto
 
 	# ── nodes ───────────────────────────────────────────────────────────────
 	def _asymptotes(self):

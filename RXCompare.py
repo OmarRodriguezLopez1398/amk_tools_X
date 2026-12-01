@@ -266,6 +266,24 @@ def graph_sig(m):
 	return ' | '.join(sorted(out, key=lambda x: (-len(x), x)))
 
 
+def graph_hash(m):
+	'''Isomer-specific hash of the molecular graph (Weisfeiler-Lehman, element labels), one per
+	fragment, sorted and joined by "/". graph_sig() only lists the bonds, so isomers with the same
+	bond types (e.g. H2CCCS and HCCCHS) share it; species_key() combines both.'''
+	out = []
+	for f in split_mol(m):
+		G = f['_nx'].copy()
+		nx.set_node_attributes(G, {i: f['symbols'][i] for i in G}, 'el')
+		out.append(nx.weisfeiler_lehman_graph_hash(G, node_attr='el', iterations=4)[:10])
+	return '/'.join(sorted(out))
+
+
+def species_key(m):
+	'''Key of a species (minimum or set of fragments) that tells isomers apart:
+	normalized bond-graph signature + " #" + graph_hash().'''
+	return _norm_sig(graph_sig(m)) + ' #' + graph_hash(m)
+
+
 # hydrides written with H first (H2O, HCl), others with H last (CH4, NH3, OH)
 _H_FIRST = {'F', 'Cl', 'Br', 'I'}
 _H_FIRST_IF_2 = {'O', 'S', 'Se', 'Te'}
