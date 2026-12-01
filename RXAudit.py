@@ -429,26 +429,45 @@ class Audit:
 
 	@staticmethod
 	def _mapped_edges(end, bt, syms):
-		'''Bonds of an end point in the atom order of the TS. The end geometries can have equivalent
-		atoms (e.g. the two H of FA) in another order than the TS, so same-element atoms are swapped
-		(pairwise local search from the stored order) while that increases the sum of the TS bond
-		orders bt over the bonds of the end point.'''
+		'''Bonds of an end point in the atom order of the TS. The geometry of an end point keeps
+		the atom order of the run where it was first found, so equivalent atoms can be in another
+		order than in the TS: the two H of FA, or whole groups (C3H3S UMA-S TS25: the C-H that
+		carries the S in MIN16 is C2-H5 in the end point and C0-H6 in the TS). Same-element atoms
+		are permuted to maximise the sum of the TS bond orders bt over the bonds of the end point,
+		by local search with two moves: swap two atoms, and swap two heavy atoms and then re-place
+		the hydrogens (a group swap, which a single swap cannot reach when each half lowers the
+		score).'''
 		edges = [tuple(e) for e in end['_nx'].edges()]
-		perm = list(range(len(syms)))
+		n = len(syms)
+		pairs = [(i, j) for i in range(n) for j in range(i + 1, n) if syms[i] == syms[j]]
+		hpairs = [(i, j) for i, j in pairs if syms[i] == 'H']
+		heavy = [(i, j) for i, j in pairs if syms[i] != 'H']
 		score = lambda p: sum(bt[p[i], p[j]] for i, j in edges)
-		best, better = score(perm), True
-		while better:
-			better = False
-			for i in range(len(syms)):
-				for j in range(i + 1, len(syms)):
-					if syms[i] != syms[j]:
-						continue
+
+		def descend(perm, cand):
+			best, better = score(perm), True
+			while better:
+				better = False
+				for i, j in cand:
 					perm[i], perm[j] = perm[j], perm[i]
 					sc = score(perm)
 					if sc > best + 1e-9:
 						best, better = sc, True
 					else:
 						perm[i], perm[j] = perm[j], perm[i]
+			return best
+
+		perm = list(range(n))
+		best, better = descend(perm, pairs), True
+		while better:
+			better = False
+			for i, j in heavy:
+				trial = list(perm)
+				trial[i], trial[j] = trial[j], trial[i]
+				descend(trial, hpairs)
+				sc = descend(trial, pairs)
+				if sc > best + 1e-9:
+					perm, best, better = trial, sc, True
 		return {frozenset((perm[i], perm[j])) for i, j in edges}
 
 	def mode_check(self, t):
