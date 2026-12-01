@@ -230,16 +230,44 @@ def _list_sep(frags):
 			   for f, g in combinations(frags, 2))
 
 
-def frag_sep_change(m1, m2):
-	'''Change of the inter-fragment distance between two TSs matched fragment-wise. Both are cut
-	into the same fragments (the connected one at the bond that reproduces the other's fragments),
-	so a bond that only crosses the bonding cutoff in one of them (same geometry, RMSD ~0) gives
-	~0, while a dative contact at 2.1 A against fragments at 3.5 A (Si2OH6 HL TS5 / UMA TS83)
-	gives ~1.4 A. inf if they are not fragment-compatible.'''
+def _cut_bond_change(conn, sep, max_maps=2000):
+	'''Smallest change of the length of the bond cut in the connected TS 'conn' that reproduces
+	the fragments of 'sep', measured on the same atom pair of 'sep' (whole-graph isomorphism after
+	the cut, so the atoms are mapped and not just the closest contact). inf if no cut works.'''
 	best = float('inf')
-	for f1, f2 in _frag_candidates(m1, m2):
-		best = min(best, abs(_list_sep(f1) - _list_sep(f2)))
+	for i, j in list(conn['_nx'].edges()):
+		G = conn['_nx'].copy()
+		G.remove_edge(i, j)
+		if nx.is_connected(G):
+			continue
+		d1 = np.linalg.norm(conn['coords'][i] - conn['coords'][j])
+		gm = nx.algorithms.isomorphism.GraphMatcher(G, sep['_nx'], node_match=_node_match)
+		for n, mp in enumerate(gm.isomorphisms_iter()):
+			if n >= max_maps:
+				break
+			best = min(best, abs(d1 - np.linalg.norm(sep['coords'][mp[i]] - sep['coords'][mp[j]])))
 	return best
+
+
+def frag_sep_change(m1, m2):
+	'''Change of the inter-fragment distance between two TSs matched fragment-wise.
+	- Same number of fragments: change of the closest inter-fragment contact.
+	- One TS connected, the other split: change of the length of the cut bond, measured on the
+	  same (mapped) atom pair. A bond that only crosses the bonding cutoff in one of them (same
+	  geometry, RMSD ~0) gives ~0, a dative contact at 2.1 A against fragments at 3.5 A (Si2OH6
+	  HL TS5 / UMA TS83) gives ~1.4 A, and an S-C bond of 1.81 A against an S atom 2.62 A away
+	  (C3H3S UMA-M TS5 / UMA-S TS163) gives 0.81 A, which the closest contact alone (a non-bonded
+	  S...H at 2.02 A against 1.81 A) would hide.
+	inf if they are not fragment-compatible.'''
+	n1, n2 = nx.number_connected_components(m1['_nx']), nx.number_connected_components(m2['_nx'])
+	if n1 == n2:
+		best = float('inf')
+		for f1, f2 in _frag_candidates(m1, m2):
+			best = min(best, abs(_list_sep(f1) - _list_sep(f2)))
+		return best
+	if abs(n1 - n2) != 1:
+		return float('inf')
+	return _cut_bond_change(m1, m2) if n1 < n2 else _cut_bond_change(m2, m1)
 
 
 def normalize_formula(f):
