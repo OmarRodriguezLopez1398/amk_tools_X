@@ -829,6 +829,38 @@ def superimpose(m1, m2):
 		return c1, c2
 	return c1, kabsch(c1, c2)
 
+def superimpose_fragments(ma, ca, mb, cb, max_maps=200):
+	'''Products: each fragment of mb (its own bonds) is superimposed on the isomorphic fragment of
+	ma, with the atoms mapped by graph isomorphism (the same atom index can sit in different
+	fragments at the two levels, e.g. the free H of C3H2S + H). ca, cb: coordinates of ma and mb in
+	the viewer frame. Fragments without a counterpart keep their place.'''
+	cb = np.array(cb, float)
+	ca = np.asarray(ca, float)
+	used = set()
+	comps_a = [sorted(c) for c in nx.connected_components(ma['_nx'])]
+	for comp in sorted(nx.connected_components(mb['_nx']), key=len, reverse=True):
+		ib = sorted(comp)
+		gb = mb['_nx'].subgraph(ib)
+		best = None
+		for k, ia in enumerate(comps_a):
+			if k in used or len(ia) != len(ib):
+				continue
+			gm = nx.algorithms.isomorphism.GraphMatcher(gb, ma['_nx'].subgraph(ia), node_match=_node_match)
+			for n, mp in enumerate(gm.isomorphisms_iter()):
+				if n >= max_maps:
+					break
+				A = ca[[mp[i] for i in ib]]
+				B = cb[ib]
+				fit = kabsch(A - A.mean(0), B - B.mean(0)) + A.mean(0)
+				r = float(np.sqrt(((fit - A) ** 2).sum(1).mean()))
+				if best is None or r < best[0]:
+					best = (r, k, fit)
+		if best is not None:
+			used.add(best[1])
+			cb[ib] = best[2]
+	return cb
+
+
 def fmt_stats(s):
 	if not s['n']:
 		return 'n=0'
@@ -1386,13 +1418,8 @@ class Comparison:
 				if list(eb['symbols']) == list(ea['symbols']):
 					cb = kabsch(ca2, cb)
 				ca = ca2
-			if kind == 'pr' and list(eb['symbols']) == list(ea['symbols']):
-				# products: each fragment is superimposed on its own (the RMSD is fragment-wise too)
-				cb = np.array(cb, float)
-				for comp in nx.connected_components(ea['_nx']):
-					idx = sorted(comp)
-					A, B = ca[idx], cb[idx]
-					cb[idx] = kabsch(A - A.mean(0), B - B.mean(0)) + A.mean(0)
+			if kind == 'pr':
+				cb = superimpose_fragments(ea, ca, eb, cb)
 
 			def lab(lv, idx):
 				if kind == 'min':
