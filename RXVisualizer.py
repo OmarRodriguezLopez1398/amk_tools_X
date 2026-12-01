@@ -671,7 +671,7 @@ def merge_level_graphs(Gref,Goth,comp,other):
 			continue
 		t = int(name[2:])
 		p = pair_b.get(t)
-		if p and any(str(x.get("name")) == "TS%d" % p["a"] for x in [G.edges[mu,mv]] if G.has_edge(mu,mv)):
+		if p and G.has_edge(mu,mv) and str(G.edges[mu,mv].get("name")) == "TS%d" % p["a"]:
 			continue                      # merged into the reference edge
 		lab = "%s %s" % (other,name)
 		if G.has_edge(mu,mv):
